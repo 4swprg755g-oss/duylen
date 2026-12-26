@@ -1,0 +1,316 @@
+import SwiftUI
+import JavaScriptCore
+import UniformTypeIdentifiers
+
+struct FormaOutput: Identifiable {
+    let id = UUID()
+    let name: String
+    let bytes: Data
+    let isModel: Bool
+    var headReadback: String = ""
+}
+
+struct FormaRow: Decodable, Identifiable {
+    let id, label, unit: String
+    let v, lo, hi, step: Double
+    let mixed, locked: Bool
+}
+struct FormaSwitch: Decodable, Identifiable {
+    let id: String
+    let on: Bool
+}
+struct AimPillar: Decodable, Identifiable {
+    let id: String
+    let left, right: Double
+    var name: String { id == "pole" ? "Tay cột" : "Vai cột" }
+}
+struct FormaValues: Decodable {
+    let g, tab, side, filename: String
+    let linked, undo, redo, extra, both, canAux, hidden, visible, rawOnly, hasHands: Bool
+    let dirty, headMode: Int
+    let headConflict, headSpecial, canMesh, meshEnabled: Bool
+    let available: [String]
+    let rows: [FormaRow]
+    let toggles: [FormaSwitch]
+    let pillars: [AimPillar]
+}
+struct FormaFrame: Decodable {
+    struct Shape: Decodable {
+        let p, n, i, vertices, count: Int
+    }
+    struct Part: Decodable {
+        let id, geo, color: Int
+        let part, side: String
+        let lit: Bool
+        let m: [Float]
+    }
+    let pieces: [Part]
+    let desc: [Shape]
+    let center: [Float]
+    let width, height: Double
+}
+private struct FormaResult: Decodable {
+    let state: FormaValues?
+    let frame: FormaFrame?
+    let data, doc, text, failure: String?
+}
+private struct FormaIssue: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+enum FormaMesh {
+    static func binary(_ gender: String) throws -> Data {
+        guard let url = Bundle.main.url(forResource: "Forma" + gender, withExtension: "bin") else {
+            throw FormaIssue("Thiếu mô hình \(gender) trong gói ứng dụng.")
+        }
+        return try Data(contentsOf: url, options: .mappedIfSafe)
+    }
+    static func build(_ doc: String, gender: String) throws -> Data {
+        var json = Data(doc.utf8)
+        while json.count % 4 != 0 { json.append(0x20) }
+        let mesh = try binary(gender)
+        var out = Data()
+        func word(_ value: Int) {
+            var le = UInt32(value).littleEndian
+            withUnsafeBytes(of: &le) { out.append(contentsOf: $0) }
+        }
+        word(0x46546C67)
+        word(2)
+        word(28 + json.count + mesh.count)
+        word(json.count)
+        word(0x4E4F534A)
+        out.append(json)
+        word(mesh.count)
+        word(0x004E4942)
+        out.append(mesh)
+        return out
+    }
+    static func settings(_ bytes: Data) throws -> [String: Any] {
+        func word(_ offset: Int) -> Int { Int(UnityFSEngine.readU32LE(bytes, offset)) }
+        let end = 20 + word(12)
+        guard bytes.count >= 20, word(0) == 0x46546C67, word(4) == 2, word(8) == bytes.count,
+              word(16) == 0x4E4F534A, end <= bytes.count, end <= 8_388_608,
+              let doc = try JSONSerialization.jsonObject(with: bytes.subdata(in: 20..<end)) as? [String: Any],
+              let nodes = doc["nodes"] as? [[String: Any]],
+              let scenes = doc["scenes"] as? [[String: Any]] else {
+            throw FormaIssue("Tệp GLB không hợp lệ.")
+        }
+        let index = doc["scene"] as? Int ?? 0
+        guard scenes.indices.contains(index), let roots = scenes[index]["nodes"] as? [Int] else {
+            throw FormaIssue("Thiếu cảnh 3D.")
+        }
+        for i in roots where nodes.indices.contains(i) {
+            if let extras = nodes[i]["extras"] as? [String: Any],
+               let settings = extras["forma"] as? [String: Any] { return settings }
+        }
+        throw FormaIssue("Chỉ mở được GLB có thông số xuất từ Forma.")
+    }
+}
+
+@MainActor
+final class FormaSession: ObservableObject {
+    @Published var output: FormaOutput?
+    @Published var notice: String?
+    @Published var pending: FormaOutput?
+    @Published private(set) var state: FormaValues?
+    private(set) var frame: FormaFrame?
+    private(set) var source: Data?
+    @Published var opened = 0
+    @Published var openModel = 0
+    private var engine: JSContext?
+    private var started = false
+
+    private func call(_ request: [String: Any]) throws -> FormaResult {
+        if engine == nil {
+            guard let ctx = JSContext(),
+                  let url = Bundle.main.url(forResource: "FormaCore", withExtension: "js") else {
+                throw FormaIssue("Thiếu bộ xử lý FormaCore trong ứng dụng.")
+            }
+            ctx.evaluateScript(try String(contentsOf: url, encoding: .utf8))
+            if let problem = ctx.exception { throw FormaIssue(problem.toString() ?? "Không thể khởi tạo Forma.") }
+            engine = ctx
+        }
+        let bytes = try JSONSerialization.data(withJSONObject: request)
+        let input = String(decoding: bytes, as: UTF8.self)
+        guard let ctx = engine, let api = ctx.objectForKeyedSubscript("FormaNative"),
+              let output = api.invokeMethod("run", withArguments: [input]), !output.isUndefined,
+              let json = output.toString() else { throw FormaIssue("Không thể đọc dữ liệu trả về từ Forma.") }
+        let result = try JSONDecoder().decode(FormaResult.self, from: Data(json.utf8))
+        if let reason = result.failure { throw FormaIssue(reason) }
+        if let values = result.state, let next = result.frame {
+            frame = next
+            state = values
+        }
+        return result
+    }
+
+    func send(_ operation: String, _ key: String = "", _ value: Double = 0, _ side: String = "") {
+        do { _ = try call(["op": operation, "k": key, "n": value, "side": side]) }
+        catch { notice = error.localizedDescription }
+    }
+    func start(_ data: Data?, name: String) {
+        guard !started else { return }
+        started = true
+        if let data = data { open(data, name: name) } else { send("init") }
+    }
+    func open(_ data: Data, name: String) {
+        started = true
+        guard !data.isEmpty, data.count <= 32 * 1024 * 1024 else {
+            notice = "Chọn tệp khác 0 byte và tối đa 32 MB."
+            if state == nil { send("init") }
+            return
+        }
+        let isModel = data.starts(with: Data("glTF".utf8))
+        if !isModel && (state?.dirty ?? 0) > 0 {
+            pending = FormaOutput(name: name, bytes: data, isModel: false)
+            return
+        }
+        load(data, name: name, keep: false)
+    }
+    func adopt(_ data: Data, name: String) { load(data, name: name, keep: false) }
+    func resolve(_ file: FormaOutput, keep: Bool) {
+        pending = nil
+        load(file.bytes, name: file.name, keep: keep)
+    }
+    private func load(_ data: Data, name: String, keep: Bool) {
+        do {
+            if data.starts(with: Data("glTF".utf8)) {
+                _ = try call(["op": "import", "config": try FormaMesh.settings(data)])
+                openModel += 1
+            } else {
+                _ = try call(["op": "load", "name": (name as NSString).lastPathComponent,
+                              "data": data.base64EncodedString(), "keep": keep])
+                source = data
+                opened += 1
+            }
+        } catch {
+            notice = error.localizedDescription
+            if state == nil { send("init") }
+        }
+    }
+    func hex(_ scope: String) -> String {
+        do { return try call(["op": "hex", "k": scope]).text ?? "" }
+        catch { return error.localizedDescription }
+    }
+    func asset() throws -> Data {
+        let answer = try call(["op": "export"])
+        guard let b64 = answer.data, let bytes = Data(base64Encoded: b64) else {
+            throw FormaIssue("Không thể xuất assetindexer.")
+        }
+        return bytes
+    }
+    func audit(_ bytes: Data, preserveHead: Bool) throws -> String {
+        let request: [String: Any] = ["op":"audit", "data":bytes.base64EncodedString(), "keep": preserveHead]
+        guard let report = try call(request).text else { throw FormaIssue("Không đọc lại được phần đầu.") }
+        return report
+    }
+    func compare(_ input: Data) {
+        do {
+            let expected = try asset()
+            if expected == input { notice = "Khớp hoàn toàn \(expected.count) byte." }
+            else if input.count != expected.count {
+                notice = "Khác kích thước. Tệp đã chọn có \(input.count) byte, bản xuất có \(expected.count) byte."
+            } else {
+                var count = 0
+                var first = ""
+                for i in expected.indices where expected[i] != input[i] {
+                    if count == 0 { first = String(format: "0x%08X", i) }
+                    count += 1
+                }
+                notice = "Khác \(count) byte. Vị trí đầu tiên ở \(first)."
+            }
+        } catch { notice = error.localizedDescription }
+    }
+    func exportFile(model: Bool) {
+        guard let values = state else { return }
+        do {
+            if model {
+                guard let doc = try call(["op": "glb"]).doc else { throw FormaIssue("Không thể tạo mô hình.") }
+                let name = values.g == "M" ? "Infinty-Nam.glb" : "Infinty-Nu.glb"
+                let data = try FormaMesh.build(doc, gender: values.g)
+                _ = try FormaMesh.settings(data)
+                output = FormaOutput(name: name, bytes: data, isModel: true)
+            } else {
+                let bytes = try asset()
+                let report = try audit(bytes, preserveHead: false)
+                output = FormaOutput(name: values.filename, bytes: bytes, isModel: false, headReadback:report)
+            }
+        } catch { notice = error.localizedDescription }
+    }
+}
+
+struct FormaExportSheet: View {
+    let file: FormaOutput
+    @ObservedObject var store: StorageManager
+    let useAvatar: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var exporting = false
+    @State private var notice = ""
+    @State private var shared: URL?
+    @State private var customName = ""
+    private var chosenName: String {
+        let trimmed = customName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "." || trimmed == ".." { return file.name }
+        let leaf = String(trimmed.prefix(160)).replacingOccurrences(of: "/", with: "_")
+        return file.isModel && !leaf.lowercased().hasSuffix(".glb") ? leaf + ".glb" : leaf
+    }
+
+    var body: some View {
+        NavigationView {
+            List {
+                Section(header: Text(file.isModel ? "Mô hình 3D" : "Bản sao assetindexer")) {
+                    TextField("Tên bản xuất", text: $customName)
+                        .autocapitalization(.none).disableAutocorrection(true)
+                    Text("\(file.bytes.count) byte").font(.caption.monospaced()).foregroundColor(.secondary)
+                }
+                Section {
+                    Button { exporting = true } label: {
+                        Label("Lưu vào Tệp trên iPhone", systemImage: "square.and.arrow.down")
+                    }
+                    Button {
+                        do {
+                            let saved = try store.saveNewCopy(data: file.bytes, fileName: chosenName)
+                            notice = "Đã lưu vào bản sao trong app\n" + saved.lastPathComponent
+                        } catch { notice = error.localizedDescription }
+                    } label: { Label("Lưu bản sao trong app", systemImage: "folder.badge.plus") }
+                    Button {
+                        do { shared = try store.createTempShareURL(data: file.bytes, fileName: chosenName) }
+                        catch { notice = error.localizedDescription }
+                    } label: { Label("Chia sẻ", systemImage: "square.and.arrow.up") }
+                    if !file.isModel {
+                        Button { dismiss(); useAvatar() } label: {
+                            Label("Dùng làm nguồn mới", systemImage: "person.crop.square")
+                        }
+                    }
+                }
+                if !file.isModel { DestinationExport(file:file) }
+                if !file.headReadback.isEmpty {
+                    Section(header: Text("Đã đọc lại đầu từ bản xuất")) {
+                        Text(file.headReadback).font(.system(.caption, design:.monospaced))
+                            .textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+                        Text("Các số theo trục cục bộ. Chế độ Lưới hiển thị thông số tương đương lấy từ ma trận.").font(.caption).foregroundColor(.secondary)
+                    }
+                }
+                if !notice.isEmpty { Text(notice).font(.footnote).foregroundColor(.accentColor) }
+            }
+            .onAppear { if customName.isEmpty { customName = file.name } }
+            .navigationTitle("Xuất tệp")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Đóng") { dismiss() } } }
+        }
+        .navigationViewStyle(.stack)
+        .tint(.accentColor)
+        .fileExporter(isPresented: $exporting, document: BinaryExportDocument(data: file.bytes),
+                      contentType: .data, defaultFilename: chosenName) { result in
+            switch result {
+            case .success(let url): notice = "Đã lưu " + url.lastPathComponent
+            case .failure(let failure): notice = failure.localizedDescription
+            }
+        }
+        .sheet(isPresented: Binding(get: { shared != nil }, set: { if !$0 { shared = nil } })) {
+            if let url = shared { ActivityShareSheet(items: [url]) }
+        }
+    }
+}

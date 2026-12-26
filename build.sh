@@ -1,8 +1,8 @@
 #!/bin/bash
 set -e
 
-PROJECT_NAME="Nova31058Packages"
-SCHEME_NAME="Nova31058Packages"
+PROJECT_NAME="FloadInfinty9"
+SCHEME_NAME="FloadInfinty9"
 BUILD_DIR="build"
 
 rm -rf "$BUILD_DIR" Payload "$PROJECT_NAME.ipa"
